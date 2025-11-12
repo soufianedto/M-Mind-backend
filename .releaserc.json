@@ -1,0 +1,11 @@
+{
+  "branches": ["main"],
+  "plugins": [
+    "@semantic-release/commit-analyzer",
+    "@semantic-release/gitlab",
+    ["@semantic-release/exec", {
+      "publishCmd": "echo ${nextRelease.version} > .VERSION"
+    }],
+    "@semantic-release/release-notes-generator"
+  ]
+}
