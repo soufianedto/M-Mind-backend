@@ -98,7 +98,7 @@ create-semantic-release:
   stage: release
   image: node:22.14.0
   script:
-    - npm install -D @semantic-release/commit-analyzer @semantic-release/gitlab @semantic-release/exec
+    - npm install -D @semantic-release/commit-analyzer @semantic-release/gitlab @semantic-release/exec @semantic-release/release-notes-generator
     - npx semantic-release --no-ci
   artifacts:
     paths:
