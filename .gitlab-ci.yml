@@ -1,0 +1,133 @@
+stages:
+  - quality
+  - build
+  - package
+  - release
+
+variables:
+  GL_TOKEN: $SEMANTIC_RELEASE_TOKEN
+  DOCKER_TLS_CERTDIR: ""
+  HTTPS_PROXY: "http://proxy.cs.hs-rm.de:8080"
+  HTTP_PROXY: "http://proxy.cs.hs-rm.de:8080"
+  http_proxy: "http://proxy.cs.hs-rm.de:8080"
+  https_proxy: "http://proxy.cs.hs-rm.de:8080"
+  NO_PROXY: "docker,.cs.hs-rm.de"
+
+# Quality Stage (Python)
+lint:
+  stage: quality
+  image: python:3.13-slim
+  script:
+    - python -V
+    - pip install --upgrade pip
+    - pip install flake8
+    - flake8 ./app/
+  rules:
+    - if: $CI_COMMIT_BRANCH
+  allow_failure: false
+
+# Build Stage (Python package)
+build-python:
+  stage: build
+  image: python:3.13
+  script:
+    - pip install --upgrade pip
+    - pip install build
+    - python -m build
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+  rules:
+    - if: $CI_COMMIT_BRANCH
+  needs:
+    - job: lint
+
+test-unit:
+  stage: build
+  image: python:3.13
+  script:
+    - pip install --upgrade pip
+    - pip install -r requirements.txt || true
+    - pip install pytest pytest-cov
+    - |
+      pytest --maxfail=1 --disable-warnings -q --junitxml=reports/junit.xml --cov=. ; rc=$?
+      if [ "$rc" -eq 5 ]; then
+        echo "No tests collected (pytest exit code 5) — treating as success."
+        exit 0
+      fi
+      exit $rc
+  artifacts:
+    reports:
+      junit: reports/junit.xml
+    paths:
+      - reports/
+      - htmlcov/
+    expire_in: 7 days
+  rules:
+    - if: $CI_COMMIT_BRANCH
+  needs:
+    - job: lint
+
+# Package Stage (build/push container snapshot)
+build-docker-snapshot:
+  image: quay.io/podman/stable
+  tags:
+    - podman
+  stage: package
+  before_script:
+    - podman login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+  script:
+    - |
+      SAFE_BRANCH=$(echo "${CI_COMMIT_BRANCH:-local}" | tr '/' '-')
+      SAFE_SHORT=${CI_COMMIT_SHORT_SHA:-unknown}
+      TAG="$CI_REGISTRY_IMAGE/snapshots:${SAFE_BRANCH}-${SAFE_SHORT}"
+      podman build --pull -t "$TAG" .
+      podman push "$TAG"
+  rules:
+    - if: $CI_COMMIT_BRANCH
+      exists:
+        - Dockerfile
+  needs:
+    - job: build-python
+      artifacts: true
+
+# Release Stage
+# Create a simple .VERSION artifact (from VERSION file, CI tag, or fallback)
+create-semantic-release:
+  stage: release
+  image: node:22.14.0
+  script:
+    - npm install -D @semantic-release/commit-analyzer @semantic-release/gitlab @semantic-release/exec
+    - npx semantic-release --no-ci
+  artifacts:
+    paths:
+      - .VERSION
+    expire_in: 1 day
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  needs:
+    - job: build-docker-snapshot
+      artifacts: false
+
+publish-docker-release:
+  image: quay.io/podman/stable
+  tags:
+    - podman
+  stage: release
+  before_script:
+    - podman login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+  script:
+    - VERSION=$(cat .VERSION 2>/dev/null || echo "1.0.0")
+    - podman pull "$CI_REGISTRY_IMAGE"/snapshots:"$CI_COMMIT_BRANCH"-"$CI_COMMIT_SHORT_SHA"
+    - podman image tag "$CI_REGISTRY_IMAGE"/snapshots:"$CI_COMMIT_BRANCH"-"$CI_COMMIT_SHORT_SHA" "$CI_REGISTRY_IMAGE"/releases:"$VERSION"
+    - podman image tag "$CI_REGISTRY_IMAGE"/snapshots:"$CI_COMMIT_BRANCH"-"$CI_COMMIT_SHORT_SHA" "$CI_REGISTRY_IMAGE"/releases:latest
+    - podman push "$CI_REGISTRY_IMAGE"/releases:"$VERSION"
+    - podman push "$CI_REGISTRY_IMAGE"/releases:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  needs:
+    - job: create-semantic-release
+      artifacts: true
+    - job: build-docker-snapshot
+      artifacts: false
